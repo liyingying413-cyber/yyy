@@ -19,7 +19,7 @@ def blob(center=(0.5, 0.5), r=0.3, points=200, wobble=0.15):
     y = center[1] + radii * np.sin(angles)
     return x, y
 
-# ---------------- palette.csv 初始化 ----------------
+# ---------------- palette.csv 持久化（工作目录内） ----------------
 def ensure_palette_csv():
     if not os.path.exists(PALETTE_FILE):
         df_init = pd.DataFrame(
@@ -43,7 +43,14 @@ def load_csv_palette():
     return [(float(row.r), float(row.g), float(row.b)) for row in df.itertuples()]
 
 # ---------------- 颜色生成 ----------------
-def make_palette(k=6, mode="pastel", base_h=0.60):
+def make_palette(k=6, mode="pastel", base_h=0.60, csv_override=None):
+    """csv_override: 若传入 DataFrame/列表，则优先使用该配色"""
+    if csv_override is not None:
+        if isinstance(csv_override, pd.DataFrame):
+            return [(float(r.r), float(r.g), float(r.b)) for r in csv_override.itertuples()]
+        else:
+            return list(csv_override)
+
     if mode == "csv":
         return load_csv_palette()
 
@@ -68,8 +75,24 @@ def make_palette(k=6, mode="pastel", base_h=0.60):
         cols.append(tuple(hsv_to_rgb([h, s, v])))
     return cols
 
+# ---------------- 调色板可视化 ----------------
+def palette_to_figure(colors, height=1.0):
+    """将颜色列表绘制成一条水平色带"""
+    if not colors:
+        colors = [(0.8, 0.8, 0.8)]
+    w = max(4, len(colors) * 0.6)
+    fig, ax = plt.subplots(figsize=(w, height))
+    ax.axis("off")
+    for i, c in enumerate(colors):
+        ax.fill_between([i, i + 1], 0, 1, color=c)
+        ax.text(i + 0.5, -0.1, str(i + 1), ha="center", va="top", fontsize=9)
+    ax.set_xlim(0, len(colors))
+    ax.set_ylim(-0.2, 1)
+    fig.tight_layout(pad=0.2)
+    return fig
+
 # ---------------- 绘图 ----------------
-def draw_poster(n_layers=8, wobble=0.15, palette_mode="pastel", seed=0, bg=(0.97, 0.97, 0.97)):
+def draw_poster(n_layers=8, wobble=0.15, palette_mode="pastel", seed=0, bg=(0.97, 0.97, 0.97), csv_override=None, base_h=0.60):
     random.seed(int(seed))
     np.random.seed(int(seed))
 
@@ -77,8 +100,7 @@ def draw_poster(n_layers=8, wobble=0.15, palette_mode="pastel", seed=0, bg=(0.97
     ax.axis("off")
     ax.set_facecolor(bg)
 
-    palette = make_palette(6, mode=palette_mode)
-    # 如果 palette.csv 为空，给个兜底色
+    palette = make_palette(6, mode=palette_mode, base_h=base_h, csv_override=csv_override)
     if palette_mode == "csv" and len(palette) == 0:
         palette = [(0.8, 0.8, 0.8)]
 
@@ -98,10 +120,9 @@ def draw_poster(n_layers=8, wobble=0.15, palette_mode="pastel", seed=0, bg=(0.97
     fig.tight_layout(pad=0)
     return fig
 
-# ---------------- UI：左侧控制区 ----------------
-st.title("🖌️ Interactive Poster (CSV Palette)")
+# ---------------- UI：生成参数 ----------------
+st.title("🖌️ Interactive Poster (CSV Palette) — with Upload & Preview")
 
-# 生成参数
 with st.sidebar:
     st.header("Generate")
     seed = st.number_input("Seed", min_value=0, max_value=999999, value=0, step=1)
@@ -111,77 +132,76 @@ with st.sidebar:
     base_h = st.slider("Mono Base Hue (0~1)", 0.0, 1.0, 0.60, 0.01)
     bg_hex = st.color_picker("Background", value="#F7F7F7")
 
-# 背景 hex -> 0~1 RGB
 def hex_to_rgb01(h):
     h = h.lstrip("#")
     return (int(h[0:2], 16)/255.0, int(h[2:4], 16)/255.0, int(h[4:6], 16)/255.0)
 
-# ---------------- UI：调色板编辑（针对 csv 模式） ----------------
+# ---------------- UI：上传 palette.csv + 预览 + 使用/保存 ----------------
 st.subheader("🎨 Palette (CSV-backed)")
-st.caption("当选择 `csv` 模式时，海报颜色来自仓库中的 palette.csv。你可以在这里增删改。")
+st.caption("选择 `csv` 模式时，海报颜色来自 palette.csv。你可以上传一个新 CSV 预览、临时使用，或覆盖保存到当前工作目录。")
 
+uploaded = st.file_uploader("Upload a palette.csv (columns: name,r,g,b in 0~1)", type=["csv"])
+csv_override_df = None
+
+def validate_palette_df(df: pd.DataFrame):
+    need = {"name", "r", "g", "b"}
+    if not need.issubset(set(df.columns)):
+        return False, "CSV 必须包含列：name,r,g,b"
+    # 数值范围检验
+    try:
+        for col in ["r", "g", "b"]:
+            if df[col].astype(float).lt(0).any() or df[col].astype(float).gt(1).any():
+                return False, f"列 {col} 的值必须在 [0,1] 范围内"
+    except Exception:
+        return False, "r/g/b 列需为数值"
+    return True, ""
+
+# 当前磁盘上的 palette.csv
 palette_df = read_palette_df()
+st.markdown("**Current palette.csv (on disk):**")
 st.dataframe(palette_df, use_container_width=True)
 
-with st.expander("➕ Add a color"):
-    c1, c2, c3, c4 = st.columns([1.2, 1, 1, 1])
-    name_new = c1.text_input("Name", value="new_color")
-    r_new = c2.number_input("R (0~1)", 0.0, 1.0, 0.5, 0.01)
-    g_new = c3.number_input("G (0~1)", 0.0, 1.0, 0.5, 0.01)
-    b_new = c4.number_input("B (0~1)", 0.0, 1.0, 0.5, 0.01)
-    if st.button("Add"):
-        df = read_palette_df()
-        df = pd.concat([df, pd.DataFrame([{"name": name_new, "r": r_new, "g": g_new, "b": b_new}])], ignore_index=True)
-        write_palette_df(df)
-        st.success(f"Added '{name_new}' to palette.csv")
-        st.experimental_rerun()
+# 可视化当前 palette.csv
+current_palette_colors = [(float(r.r), float(r.g), float(r.b)) for r in palette_df.itertuples()]
+st.pyplot(palette_to_figure(current_palette_colors), clear_figure=True)
 
-with st.expander("✏️ Update a color"):
-    all_names = list(palette_df["name"]) if not palette_df.empty else []
-    if all_names:
-        to_update = st.selectbox("Select color", all_names)
-        c1, c2, c3 = st.columns(3)
-        r_u = c1.number_input("New R (0~1)", 0.0, 1.0, float(palette_df.loc[palette_df["name"] == to_update, "r"].values[0]), 0.01)
-        g_u = c2.number_input("New G (0~1)", 0.0, 1.0, float(palette_df.loc[palette_df["name"] == to_update, "g"].values[0]), 0.01)
-        b_u = c3.number_input("New B (0~1)", 0.0, 1.0, float(palette_df.loc[palette_df["name"] == to_update, "b"].values[0]), 0.01)
-        if st.button("Update"):
-            df = read_palette_df()
-            if to_update in df["name"].values:
-                idx = df.index[df["name"] == to_update][0]
-                df.at[idx, "r"] = r_u
-                df.at[idx, "g"] = g_u
-                df.at[idx, "b"] = b_u
-                write_palette_df(df)
-                st.success(f"Updated '{to_update}'")
+if uploaded is not None:
+    try:
+        df_up = pd.read_csv(uploaded)
+        ok, msg = validate_palette_df(df_up)
+        if not ok:
+            st.error(msg)
+        else:
+            st.success("上传 CSV 校验通过。下面是预览：")
+            st.dataframe(df_up, use_container_width=True)
+            st.pyplot(palette_to_figure([(float(r.r), float(r.g), float(r.b)) for r in df_up.itertuples()]), clear_figure=True)
+            c1, c2 = st.columns(2)
+            if c1.button("仅本次使用（不写入磁盘）"):
+                csv_override_df = df_up.copy()
+                st.info("已启用上传的配色用于本次预览与生成（不会覆盖 palette.csv）。")
+            if c2.button("覆盖保存到 palette.csv"):
+                write_palette_df(df_up.copy())
+                st.success("已覆盖保存到工作目录 palette.csv。")
                 st.experimental_rerun()
-    else:
-        st.info("palette.csv 为空，先添加一条颜色。")
+    except Exception as e:
+        st.error(f"读取上传文件失败：{e}")
 
-with st.expander("🗑️ Delete a color"):
-    all_names2 = list(palette_df["name"]) if not palette_df.empty else []
-    if all_names2:
-        to_delete = st.selectbox("Select color to delete", all_names2, key="del")
-        if st.button("Delete"):
-            df = read_palette_df()
-            df = df[df["name"] != to_delete]
-            write_palette_df(df)
-            st.warning(f"Deleted '{to_delete}'")
-            st.experimental_rerun()
-    else:
-        st.info("palette.csv 为空，无可删除项。")
+# 导出当前 palette.csv
+csv_bytes = palette_df.to_csv(index=False).encode("utf-8")
+st.download_button("Download current palette.csv", data=csv_bytes, file_name="palette.csv", mime="text/csv")
 
-# ---------------- 生成并展示 ----------------
+# ---------------- 生成 + 预览 + 下载 ----------------
 fig = draw_poster(
     n_layers=n_layers,
     wobble=wobble,
     palette_mode=("mono" if mode == "mono" else mode),
     seed=seed,
     bg=hex_to_rgb01(bg_hex),
+    csv_override=csv_override_df,
+    base_h=base_h,
 )
-
 st.pyplot(fig)
 
-# ---------------- 下载 PNG ----------------
 buf = io.BytesIO()
 fig.savefig(buf, format="png", dpi=300, bbox_inches="tight", pad_inches=0)
 st.download_button(
